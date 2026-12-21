@@ -2,43 +2,67 @@ import type { Mask, Rect } from './engine';
 import { toRects } from './engine';
 import type { LayerDef, Pdk } from './pdk';
 
+export interface LayerShapes {
+  layer: LayerDef;
+  /** Art rectangles as [x0, y0, x1, y1] in nm, y up. */
+  rects: [number, number, number, number][];
+  gridRects: Rect[];
+}
+
 /** Physical layout in integer nanometres, origin at the lower-left corner of the boundary. */
 export interface Layout {
   name: string;
   pdk: Pdk;
-  layer: LayerDef;
+  /** One entry per metal layer, lowest metal first. */
+  shapes: LayerShapes[];
   /** Cell size in nm. */
   pixel: number;
   /** Margin between the boundary and the art, in nm. */
   margin: number;
   widthNm: number;
   heightNm: number;
-  /** Art rectangles as [x0, y0, x1, y1] in nm, y up. */
-  rects: [number, number, number, number][];
-  gridRects: Rect[];
   /** Fill-block marker layers drawn over the whole macro (empty = none). */
   noFill: [number, number][];
   cols: number;
   rows: number;
 }
 
-export function buildLayout(mask: Mask, name: string, pdk: Pdk, layer: LayerDef, pixelUm: number, marginUm: number, noFill: [number, number][] = []): Layout {
+export function buildLayout(
+  layers: { layer: LayerDef; mask: Mask }[],
+  name: string,
+  pdk: Pdk,
+  pixelUm: number,
+  marginUm: number,
+  noFill: [number, number][] = [],
+): Layout {
+  const { w, h } = layers[0].mask;
   const pixel = Math.round(pixelUm * 1000);
   const gridNm = Math.round(pdk.grid * 1000);
   const margin = Math.ceil(Math.round(marginUm * 1000) / gridNm) * gridNm;
-  const gridRects = toRects(mask);
-  const rects = gridRects.map((r): [number, number, number, number] => [
-    margin + r.x * pixel,
-    margin + (mask.h - r.y - r.h) * pixel,
-    margin + (r.x + r.w) * pixel,
-    margin + (mask.h - r.y) * pixel,
-  ]);
+  const shapes = layers.map(({ layer, mask }): LayerShapes => {
+    const gridRects = toRects(mask);
+    return {
+      layer,
+      gridRects,
+      rects: gridRects.map((r): [number, number, number, number] => [
+        margin + r.x * pixel,
+        margin + (h - r.y - r.h) * pixel,
+        margin + (r.x + r.w) * pixel,
+        margin + (h - r.y) * pixel,
+      ]),
+    };
+  });
   return {
-    name, pdk, layer, pixel, margin,
-    widthNm: mask.w * pixel + 2 * margin,
-    heightNm: mask.h * pixel + 2 * margin,
-    rects, gridRects, noFill, cols: mask.w, rows: mask.h,
+    name, pdk, pixel, margin, shapes, noFill,
+    widthNm: w * pixel + 2 * margin,
+    heightNm: h * pixel + 2 * margin,
+    cols: w, rows: h,
   };
+}
+
+/** Total number of art rectangles across all layers. */
+export function rectCount(layout: Layout): number {
+  return layout.shapes.reduce((n, s) => n + s.rects.length, 0);
 }
 
 // ---------------------------------------------------------------- GDSII ----
@@ -135,8 +159,10 @@ export function writeGds(layout: Layout, date = new Date()): Uint8Array {
   const [bl, bd] = layout.pdk.boundary;
   g.boundary(bl, bd, 0, 0, layout.widthNm, layout.heightNm);
   for (const [nl, nd] of layout.noFill) g.boundary(nl, nd, 0, 0, layout.widthNm, layout.heightNm);
-  const [l, d] = layout.layer.gds;
-  for (const [x0, y0, x1, y1] of layout.rects) g.boundary(l, d, x0, y0, x1, y1);
+  for (const { layer, rects } of layout.shapes) {
+    const [l, d] = layer.gds;
+    for (const [x0, y0, x1, y1] of rects) g.boundary(l, d, x0, y0, x1, y1);
+  }
   g.none(0x07);
   g.none(0x04);
   return g.bytes();
@@ -146,7 +172,7 @@ export function writeGds(layout: Layout, date = new Date()): Uint8Array {
 
 const um = (nm: number) => (nm / 1000).toFixed(3);
 
-/** LEF abstract: a block macro whose art layer is fully obstructed so the router stays off it. */
+/** LEF abstract: a block macro whose art layers are fully obstructed so the router stays off it. */
 export function writeLef(layout: Layout): string {
   const w = um(layout.widthNm), h = um(layout.heightNm);
   return [
@@ -161,8 +187,7 @@ export function writeLef(layout: Layout): string {
     `  SIZE ${w} BY ${h} ;`,
     '  SYMMETRY X Y ;',
     '  OBS',
-    `    LAYER ${layout.layer.lef} ;`,
-    `      RECT 0.000 0.000 ${w} ${h} ;`,
+    ...layout.shapes.flatMap((s) => [`    LAYER ${s.layer.lef} ;`, `      RECT 0.000 0.000 ${w} ${h} ;`]),
     '  END',
     `END ${layout.name}`,
     '',
@@ -175,11 +200,13 @@ export function writeLef(layout: Layout): string {
 
 export function writeSvg(layout: Layout): string {
   const W = layout.widthNm / 1000, H = layout.heightNm / 1000;
-  const body = layout.rects
-    .map(([x0, y0, x1, y1]) => `<rect x="${um(x0)}" y="${um(layout.heightNm - y1)}" width="${um(x1 - x0)}" height="${um(y1 - y0)}"/>`)
+  const groups = layout.shapes
+    .map((s) => `<g fill="${s.layer.color}" fill-opacity="0.9">` +
+      s.rects.map(([x0, y0, x1, y1]) => `<rect x="${um(x0)}" y="${um(layout.heightNm - y1)}" width="${um(x1 - x0)}" height="${um(y1 - y0)}"/>`).join('') +
+      '</g>')
     .join('');
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">` +
-    `<rect width="${W}" height="${H}" fill="#0b0f14"/><g fill="${layout.layer.color}">${body}</g></svg>\n`;
+    `<rect width="${W}" height="${H}" fill="#0b0f14"/>${groups}</svg>\n`;
 }
 
 // ------------------------------------------------------------- snippets ----

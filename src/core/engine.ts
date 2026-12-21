@@ -300,3 +300,123 @@ export function largestSolidSquare(m: Mask): number {
   }
   return best;
 }
+
+// ------------------------------------------------------------ multicolor ----
+
+export interface Quantized {
+  width: number;
+  height: number;
+  /** Palette index per pixel, -1 where the pixel is transparent. Palette is sorted by area, largest first. */
+  labels: Int8Array;
+  palette: [number, number, number][];
+}
+
+/**
+ * Reduce the visible pixels to at most `count` colors with median cut.
+ * Deterministic: the same image always gives the same palette.
+ */
+export function quantize(img: RgbaImage, alphaThreshold: number, count: number): Quantized {
+  const n = img.width * img.height;
+  const d = img.data;
+  const t = Math.max(1, Math.min(255, alphaThreshold));
+  const visible: number[] = [];
+  for (let p = 0; p < n; p++) if (d[p * 4 + 3] >= t) visible.push(p);
+
+  // Median cut on a subsample keeps this fast on large images.
+  const step = Math.max(1, Math.floor(visible.length / 60000));
+  let boxes: number[][] = [[]];
+  for (let i = 0; i < visible.length; i += step) boxes[0].push(visible[i]);
+  const range = (box: number[], ch: number) => {
+    let lo = 255, hi = 0;
+    for (const p of box) { const v = d[p * 4 + ch]; if (v < lo) lo = v; if (v > hi) hi = v; }
+    return hi - lo;
+  };
+  while (boxes.length < count) {
+    let best = -1, bestCh = 0, bestScore = 0;
+    boxes.forEach((box, i) => {
+      for (let ch = 0; ch < 3; ch++) {
+        const score = range(box, ch) * Math.sqrt(box.length);
+        if (score > bestScore) { bestScore = score; best = i; bestCh = ch; }
+      }
+    });
+    if (best < 0) break; // every box is a single color
+    const box = boxes[best].slice().sort((a, b) => d[a * 4 + bestCh] - d[b * 4 + bestCh]);
+    const lo = d[box[0] * 4 + bestCh], hi = d[box[box.length - 1] * 4 + bestCh];
+    const mid = (lo + hi) / 2;
+    let cut = box.findIndex((p) => d[p * 4 + bestCh] > mid);
+    if (cut <= 0) cut = box.length >> 1;
+    boxes.splice(best, 1, box.slice(0, cut), box.slice(cut));
+  }
+  boxes = boxes.filter((b) => b.length > 0);
+  const centers = boxes.map((box) => {
+    let r = 0, g = 0, b = 0;
+    for (const p of box) { r += d[p * 4]; g += d[p * 4 + 1]; b += d[p * 4 + 2]; }
+    return [r / box.length, g / box.length, b / box.length];
+  });
+
+  const raw = new Int8Array(n).fill(-1);
+  const counts = new Array(centers.length).fill(0);
+  for (const p of visible) {
+    let best = 0, bestDist = Infinity;
+    for (let c = 0; c < centers.length; c++) {
+      const dr = d[p * 4] - centers[c][0], dg = d[p * 4 + 1] - centers[c][1], db = d[p * 4 + 2] - centers[c][2];
+      const dist = dr * dr + dg * dg + db * db;
+      if (dist < bestDist) { bestDist = dist; best = c; }
+    }
+    raw[p] = best;
+    counts[best]++;
+  }
+
+  const order = centers.map((_, i) => i).filter((i) => counts[i] > 0).sort((a, b) => counts[b] - counts[a]);
+  const remap = new Int8Array(centers.length).fill(-1);
+  order.forEach((old, i) => (remap[old] = i));
+  const labels = new Int8Array(n).fill(-1);
+  for (const p of visible) labels[p] = remap[raw[p]];
+  return {
+    width: img.width, height: img.height, labels,
+    palette: order.map((i) => [Math.round(centers[i][0]), Math.round(centers[i][1]), Math.round(centers[i][2])]),
+  };
+}
+
+/**
+ * Resample a label image onto a cols-wide grid over the bounding box of the selected labels.
+ * A cell is used when selected labels cover at least `activation` of it; it then takes the
+ * selected label with the largest share, so no cell ever belongs to two colors.
+ */
+export function pixelateLabels(q: Quantized, selected: boolean[], cols: number, activation = 0.5): { w: number; h: number; data: Int8Array } {
+  let x0 = q.width, y0 = q.height, x1 = -1, y1 = -1;
+  for (let y = 0; y < q.height; y++)
+    for (let x = 0; x < q.width; x++) {
+      const l = q.labels[y * q.width + x];
+      if (l >= 0 && selected[l]) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
+  if (x1 < 0) return { w: 1, h: 1, data: new Int8Array([-1]) };
+  const sw = x1 - x0 + 1, sh = y1 - y0 + 1;
+  const w = Math.max(1, Math.min(cols, sw));
+  const h = Math.max(1, Math.min(sh, Math.round((w * sh) / sw)));
+  const out = new Int8Array(w * h).fill(-1);
+  const tally = new Uint32Array(q.palette.length);
+  for (let r = 0; r < h; r++) {
+    const ya = y0 + Math.floor((r * sh) / h), yb = y0 + Math.max(Math.floor((r * sh) / h) + 1, Math.floor(((r + 1) * sh) / h));
+    for (let c = 0; c < w; c++) {
+      const xa = x0 + Math.floor((c * sw) / w), xb = x0 + Math.max(Math.floor((c * sw) / w) + 1, Math.floor(((c + 1) * sw) / w));
+      tally.fill(0);
+      let used = 0;
+      for (let y = ya; y < yb; y++)
+        for (let x = xa; x < xb; x++) {
+          const l = q.labels[y * q.width + x];
+          if (l >= 0 && selected[l]) { tally[l]++; used++; }
+        }
+      if (used / ((xb - xa) * (yb - ya)) < activation) continue;
+      let best = 0;
+      for (let l = 1; l < tally.length; l++) if (tally[l] > tally[best]) best = l;
+      out[r * w + c] = best;
+    }
+  }
+  return { w, h, data: out };
+}

@@ -2,11 +2,11 @@ import { writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   checkGrid, countCells, drcCleanup, fillHoles, imageToMask, largestSolidSquare, newMask, pixelate,
-  removeIslands, toRects, trim, type Mask,
+  pixelateLabels, quantize, removeIslands, toRects, trim, type Mask,
 } from '../src/core/engine';
-import { buildLayout, real8, sanitizeName, writeGds, writeLef, writeSvg } from '../src/core/export';
+import { buildLayout, rectCount, real8, sanitizeName, writeGds, writeLef, writeSvg } from '../src/core/export';
 import { getLayer, getPdk, noFillLayers, PDKS, safePixel, snapDown } from '../src/core/pdk';
-import { run } from '../src/core/pipeline';
+import { defaultAssign, run } from '../src/core/pipeline';
 
 function maskFrom(rows: string[]): Mask {
   const m = newMask(rows[0].length, rows.length);
@@ -182,7 +182,7 @@ describe('export', () => {
   it('writes a readable GDS with the boundary and art on the right layers', () => {
     const pdk = getPdk('sky130'), layer = getLayer(pdk, 'met4');
     const mask = maskFrom(['##.', '##.', '..#']);
-    const L = buildLayout(mask, 'demo', pdk, layer, 0.4, 0.4);
+    const L = buildLayout([{ layer, mask }], 'demo', pdk, 0.4, 0.4);
     const gds = readGds(writeGds(L, new Date(2026, 0, 1)));
     expect(gds.name).toBe('demo');
     expect(gds.units[0]).toBeCloseTo(1e-3, 12);
@@ -196,7 +196,7 @@ describe('export', () => {
 
   it('writes LEF and SVG that match the layout size', () => {
     const pdk = getPdk('sg13g2'), layer = getLayer(pdk, 'TopMetal1');
-    const L = buildLayout(maskFrom(['#']), 'art', pdk, layer, 2, 2);
+    const L = buildLayout([{ layer, mask: maskFrom(['#']) }], 'art', pdk, 2, 2);
     const lef = writeLef(L);
     expect(lef).toContain('MACRO art');
     expect(lef).toContain('SIZE 6.000 BY 6.000 ;');
@@ -212,18 +212,18 @@ describe('export', () => {
 });
 
 describe('pipeline', () => {
-  const settings = { pdk: 'sky130', layer: 'met4', name: 'disc', mode: 'alpha' as const, threshold: 128, cols: 64, widthUm: 60, cleanup: true, fillHolesCells: 0, noFill: true };
+  const settings = { pdk: 'sky130', layer: 'met4', name: 'disc', mode: 'alpha' as const, threshold: 128, cols: 64, widthUm: 60, cleanup: true, fillHolesCells: 0, noFill: true, colors: 1, assign: [] as string[] };
 
   it('produces a legal, on-grid layout for a simple image', () => {
     const r = run(disc(256), settings);
     expect(r.pixelUm).toBeGreaterThanOrEqual(r.safePixelUm);
     expect(Math.round(r.pixelUm * 1000) % 5).toBe(0);
     expect(r.violations).toEqual({ diagonal: 0, narrow: 0, tightGap: 0, smallIsland: 0 });
-    expect(r.layout.rects.length).toBeGreaterThan(0);
+    expect(rectCount(r.layout)).toBeGreaterThan(0);
     expect(r.layout.noFill).toEqual([[112, 4], [117, 4]]);
     expect(r.density).toBeGreaterThan(0.6);
     expect(r.density).toBeLessThan(0.9);
-    for (const [x0, y0, x1, y1] of r.layout.rects) {
+    for (const [x0, y0, x1, y1] of r.layout.shapes[0].rects) {
       expect(x0 % 5 + y0 % 5 + x1 % 5 + y1 % 5).toBe(0);
       expect(x1 - x0).toBeGreaterThanOrEqual(300);
       expect(y1 - y0).toBeGreaterThanOrEqual(300);
@@ -253,5 +253,72 @@ describe('pipeline', () => {
   it('warns when nothing is left', () => {
     const empty = { width: 4, height: 4, data: new Uint8Array(64) };
     expect(run(empty, settings).warnings[0]).toContain('No metal');
+  });
+});
+
+/** Three vertical bands: red, green, blue, with a transparent column at each side. */
+function bands(w: number, h: number) {
+  const data = new Uint8Array(w * h * 4);
+  const inner = w - 2;
+  for (let y = 0; y < h; y++)
+    for (let x = 1; x < w - 1; x++) {
+      const band = Math.min(2, Math.floor(((x - 1) * 3) / inner));
+      const i = (y * w + x) * 4;
+      data[i + band] = 255;
+      data[i + 3] = 255;
+    }
+  return { width: w, height: h, data };
+}
+
+describe('multicolor', () => {
+  it('quantizes to the exact colors and sorts the palette by area', () => {
+    const img = { width: 4, height: 1, data: new Uint8Array([255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0]) };
+    const q = quantize(img, 128, 3);
+    expect(q.palette).toEqual([[255, 0, 0], [0, 0, 255]]);
+    expect([...q.labels]).toEqual([0, 0, 1, -1]);
+  });
+
+  it('gives every cell at most one color and honours skipped colors', () => {
+    const q = quantize(bands(62, 20), 128, 3);
+    expect(q.palette.length).toBe(3);
+    const all = pixelateLabels(q, [true, true, true], 30);
+    expect(all.w).toBe(30);
+    expect(new Set(all.data)).toEqual(new Set([0, 1, 2]));
+    const two = pixelateLabels(q, [true, false, true], 30);
+    expect([...new Set(two.data)].sort()).not.toContain(1);
+  });
+
+  it('assigns layers from the top of the stack downwards', () => {
+    expect(defaultAssign('sky130', 'met4', 3, false)).toEqual(['met4', 'met3', 'met2']);
+    expect(defaultAssign('sky130', 'met4', 3, true)).toEqual(['', 'met4', 'met3']);
+    expect(defaultAssign('sky130', 'met1', 3, false)).toEqual(['met1', 'met1', 'met1']);
+  });
+
+  it('writes each color on its own layer, sized for the strictest one', () => {
+    const base = { pdk: 'sky130', layer: 'met4', name: 'rgb', mode: 'alpha' as const, threshold: 128, cols: 60, widthUm: 120, cleanup: true, fillHolesCells: 0, noFill: true };
+    const r = run(bands(302, 100), { ...base, colors: 3, assign: ['met4', 'met3', 'met5'] });
+    expect(r.layers.map((l) => l.layer.name)).toEqual(['met3', 'met4', 'met5']);
+    expect(r.safePixelUm).toBe(1.6);
+    expect(r.pixelUm).toBeGreaterThanOrEqual(1.6);
+    expect(r.violations).toEqual({ diagonal: 0, narrow: 0, tightGap: 0, smallIsland: 0 });
+    expect(r.layout.noFill).toEqual([[107, 24], [112, 4], [117, 4]]);
+    // No cell is metal on two layers.
+    for (let p = 0; p < r.mask.data.length; p++)
+      expect(r.layers.reduce((n, l) => n + l.mask.data[p], 0)).toBeLessThanOrEqual(1);
+    const gds = readGds(writeGds(r.layout));
+    const seen = new Set(gds.shapes.map((s) => `${s.layer}/${s.datatype}`));
+    for (const key of ['70/20', '71/20', '72/20', '235/4', '107/24', '112/4', '117/4']) expect(seen.has(key), key).toBe(true);
+    expect(writeLef(r.layout).match(/LAYER met[345] ;/g)?.length).toBe(3);
+    if (process.env.GDS_MULTI_OUT) writeFileSync(process.env.GDS_MULTI_OUT, writeGds(r.layout));
+  });
+
+  it('merges two colors sent to the same layer and reports when all are skipped', () => {
+    const base = { pdk: 'sky130', layer: 'met4', name: 'rgb', mode: 'alpha' as const, threshold: 128, cols: 30, widthUm: 60, cleanup: true, fillHolesCells: 0, noFill: false };
+    const same = run(bands(62, 20), { ...base, colors: 3, assign: ['met4', 'met4', ''] });
+    expect(same.layers.length).toBe(1);
+    expect(same.density).toBeGreaterThan(0.9);
+    const none = run(bands(62, 20), { ...base, colors: 3, assign: ['', '', ''] });
+    expect(none.warnings[0]).toContain('Skip');
+    expect(rectCount(none.layout)).toBe(0);
   });
 });
