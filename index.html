@@ -33,13 +33,22 @@
         <label>PDK
           <select id="pdk"></select>
         </label>
-        <label>Metal layer
+        <label><span id="layerLabel">Metal layer</span>
           <select id="layer"></select>
         </label>
         <p id="rules" class="hint"></p>
 
         <h2>Image</h2>
-        <label>Metal comes from
+        <label>Colors
+          <select id="colors">
+            <option value="1">One layer</option>
+            <option value="2">2 colors, one layer each</option>
+            <option value="3">3 colors, one layer each</option>
+            <option value="4">4 colors, one layer each</option>
+          </select>
+        </label>
+        <div id="assign" class="assign" hidden></div>
+        <label id="modeLabel">Metal comes from
           <select id="mode">
             <option value="alpha">Opaque pixels (transparent PNG)</option>
             <option value="dark">Dark pixels</option>

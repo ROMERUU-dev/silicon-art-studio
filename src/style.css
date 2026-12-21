@@ -190,3 +190,8 @@ canvas { display: block; width: 100%; height: 100%; }
   .brand p { display: none; }
   .canvas-wrap { height: 50vh; }
 }
+
+.assign { margin: 0 0 10px; }
+.swatch { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.swatch span { width: 26px; height: 26px; flex: none; border-radius: 5px; border: 1px solid var(--line); }
+.swatch select { margin-top: 0; }
